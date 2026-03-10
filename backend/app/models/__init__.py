@@ -198,6 +198,14 @@ class BscIndicator(Base, TenantMixin, TimestampMixin):
     target_value: Mapped[Optional[Decimal]] = mapped_column(Numeric(18, 4))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     objective: Mapped[Optional[str]] = mapped_column(String(300))
+    # Extended KPI Engine fields
+    formula: Mapped[Optional[str]] = mapped_column(Text)          # human-readable formula
+    frequency: Mapped[str] = mapped_column(String(20), default="Mensual")  # Diario|Semanal|Mensual|Trimestral
+    category: Mapped[Optional[str]] = mapped_column(String(50))   # Rentabilidad|Liquidez|...
+    alert_red: Mapped[Optional[Decimal]] = mapped_column(Numeric(18, 4))   # threshold red
+    alert_yellow: Mapped[Optional[Decimal]] = mapped_column(Numeric(18, 4))  # threshold yellow
+    alert_green: Mapped[Optional[Decimal]] = mapped_column(Numeric(18, 4))   # threshold green
+    alert_direction: Mapped[str] = mapped_column(String(10), default="higher")  # higher|lower (higher=green is max)
 
     measurements: Mapped[List["BscMeasurement"]] = relationship(back_populates="indicator", cascade="all, delete-orphan")
 
@@ -216,6 +224,10 @@ class BscMeasurement(Base, TenantMixin):
     target_value: Mapped[Optional[Decimal]] = mapped_column(Numeric(18, 4))
     traffic_light: Mapped[Optional[str]] = mapped_column(String(1))  # G|Y|R
     notes: Mapped[Optional[str]] = mapped_column(Text)
+    period: Mapped[Optional[str]] = mapped_column(String(20))  # e.g. "2026-03" or "2026-Q1"
+    previous_value: Mapped[Optional[Decimal]] = mapped_column(Numeric(18, 4))
+    variance_pct: Mapped[Optional[Decimal]] = mapped_column(Numeric(10, 4))  # % change vs previous
+    is_auto_calculated: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     indicator: Mapped["BscIndicator"] = relationship(back_populates="measurements")
@@ -223,6 +235,80 @@ class BscMeasurement(Base, TenantMixin):
     __table_args__ = (
         Index("ix_bsc_measurements_tenant_indicator", "tenant_id", "indicator_id"),
         Index("ix_bsc_measurements_tenant_date", "tenant_id", "measurement_date"),
+        Index("ix_bsc_measurements_period", "tenant_id", "period"),
+    )
+
+
+# ── BPM Process Management ─────────────────────────────────────────────────────
+class ProcessDefinition(Base, TenantMixin, TimestampMixin):
+    """BPMN Process definition (stores the XML and metadata)."""
+    __tablename__ = "bpm_process_definitions"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    key: Mapped[str] = mapped_column(String(100), nullable=False)   # e.g. 'purchase_approval'
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(Text)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    bpmn_xml: Mapped[Optional[str]] = mapped_column(Text)           # raw BPMN 2.0 XML
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_by: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    category: Mapped[Optional[str]] = mapped_column(String(50))     # Financiero|Compras|RRHH|...
+
+    instances: Mapped[List["ProcessInstance"]] = relationship(back_populates="definition", cascade="all, delete-orphan")
+
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "key", "version", name="uq_bpm_def_tenant_key_ver"),
+        Index("ix_bpm_def_tenant", "tenant_id"),
+    )
+
+
+class ProcessInstance(Base, TenantMixin, TimestampMixin):
+    """A running (or completed) instance of a process definition."""
+    __tablename__ = "bpm_process_instances"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    definition_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("bpm_process_definitions.id"), nullable=False)
+    business_key: Mapped[Optional[str]] = mapped_column(String(100))  # e.g. invoice number
+    status: Mapped[str] = mapped_column(String(20), default="running")  # running|completed|cancelled|error
+    started_by: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    variables: Mapped[dict] = mapped_column(JSONB, default=dict)    # process variables
+    current_state: Mapped[Optional[str]] = mapped_column(JSONB)     # SpiffWorkflow serialized state
+    error_message: Mapped[Optional[str]] = mapped_column(Text)
+
+    definition: Mapped["ProcessDefinition"] = relationship(back_populates="instances")
+    tasks: Mapped[List["ProcessTask"]] = relationship(back_populates="instance", cascade="all, delete-orphan")
+
+    __table_args__ = (
+        Index("ix_bpm_inst_tenant_status", "tenant_id", "status"),
+        Index("ix_bpm_inst_tenant_def", "tenant_id", "definition_id"),
+    )
+
+
+class ProcessTask(Base, TenantMixin, TimestampMixin):
+    """Individual task within a process instance (human or system)."""
+    __tablename__ = "bpm_process_tasks"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    instance_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("bpm_process_instances.id"), nullable=False)
+    task_key: Mapped[str] = mapped_column(String(100), nullable=False)   # BPMN task id
+    task_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    task_type: Mapped[str] = mapped_column(String(20), default="user")   # user|service|script
+    status: Mapped[str] = mapped_column(String(20), default="pending")   # pending|active|completed|cancelled
+    assigned_to: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    due_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    completed_by: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    form_data: Mapped[dict] = mapped_column(JSONB, default=dict)    # Data submitted when completing task
+    comments: Mapped[Optional[str]] = mapped_column(Text)
+
+    instance: Mapped["ProcessInstance"] = relationship(back_populates="tasks")
+
+    __table_args__ = (
+        Index("ix_bpm_task_tenant_status", "tenant_id", "status"),
+        Index("ix_bpm_task_tenant_assigned", "tenant_id", "assigned_to"),
+        Index("ix_bpm_task_instance", "instance_id"),
     )
 
 
